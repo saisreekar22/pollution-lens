@@ -363,7 +363,7 @@ def create_app():
 
         with gr.Row(equal_height=True): # Ensure map and results align
             with gr.Column(scale=65): # 65% width
-                map_out = gr.HTML(label="Interactive Map", min_height=700) # Slightly shorter to fit
+                map_out = gr.HTML(label="Interactive Map") # Slightly shorter to fit
             
             with gr.Column(scale=35): # 35% width
                 res_box = gr.HTML(label="Results")
