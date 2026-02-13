@@ -1,4 +1,5 @@
 gradio==3.50.2
+pyaudioop
 huggingface-hub<0.25.0
 lightgbm>=4.5.0
 folium>=0.16.0
