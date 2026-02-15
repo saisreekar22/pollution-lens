@@ -231,11 +231,22 @@ def predict_pm25(lat, lon):
     
     if _MODELS:
         try:
-            print(f"Predicting with features: {feature_vector}")
-            lower = _MODELS["lower"].predict([feature_vector])[0]
-            median = _MODELS["median"].predict([feature_vector])[0]
-            upper = _MODELS["upper"].predict([feature_vector])[0]
-            print(f"Model Output: {lower}, {median}, {upper}")
+            # 1. Check distance to nearest sensor
+            # If > 50km, the ML model is unreliable (trained on US data).
+            # We trust the Global API baseline directly instead.
+            dist_nearest = nearest_sensors[0]["dist"] if nearest_sensors else 999999
+            
+            if dist_nearest > 50000: # 50km threshold
+                print(f"Sensor too far ({dist_nearest}m). Bypassing ML model, using Global API baseline.")
+                median = float(global_pm25)
+                lower = median * 0.5 # Wider uncertainty for API data
+                upper = median * 1.5
+            else:
+                print(f"Predicting with features: {feature_vector}")
+                lower = _MODELS["lower"].predict([feature_vector])[0]
+                median = _MODELS["median"].predict([feature_vector])[0]
+                upper = _MODELS["upper"].predict([feature_vector])[0]
+                print(f"Model Output: {lower}, {median}, {upper}")
             
             # PHYSICS CORRECTION LAYER (To ensure variance even if model is stuck)
             # If we are using global features (no nearby sensors), we apply heuristics manually
@@ -260,8 +271,10 @@ def predict_pm25(lat, lon):
             if elev > 10: median *= (1.0 - (elev / 2000.0)) # 100m -> 5% reduction
             
             # Recalculate bounds
-            lower = median * 0.8
-            upper = median * 1.2
+            if dist_nearest <= 50000: # Only tighten bounds if model was used
+                lower = median * 0.8
+                upper = median * 1.2
+            
             print(f"Corrected Output: {lower}-{upper}")
 
         except Exception as e:
