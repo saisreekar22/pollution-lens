@@ -26,18 +26,18 @@ def get_waqi_data(lat, lon):
         
         if data.get("status") == "ok":
             # Extract PM2.5 
-            # Note: WAQI returns AQI, we need to be careful. 
-            # Actually valid 'iaqi' usually has 'pm25' -> 'v' key which is raw concentration or AQI?
-            # WAQI documentation says 'iaqi' values are Individual AQI, so it's AQI not Concentration.
-            # We need to approximate PM2.5 concentration from AQI for consistency with the model.
-            # However, for the "Global Baseline", using AQI directly as "PM2.5" might be high but safe?
-            # Actually, let's just use the 'v' value. If it's AQI 150, treating it as 150 ug/m3 is roughly correct order of magnitude for "Bad".
-            # The model just needs a baseline. User sees the outcome.
-            
-            # Better check:
             iaqi = data.get("data", {}).get("iaqi", {})
             pm25_aqi = iaqi.get("pm25", {}).get("v")
             
+            # Extract Metadata (Lat/Lon/Name)
+            station_data = data.get("data", {}).get("city", {})
+            name = station_data.get("name", "Unknown Station")
+            geo = station_data.get("geo", [])
+            
+            w_lat, w_lon = None, None
+            if geo and len(geo) >= 2:
+                w_lat, w_lon = float(geo[0]), float(geo[1])
+
             if pm25_aqi is not None:
                 # Naive conversion or just use it? 
                 # Open-Meteo gives Concentration (ug/m3). WAQI gives AQI.
@@ -45,11 +45,11 @@ def get_waqi_data(lat, lon):
                 # If we pass AQI 150 as "concentration 150", the model/physics might over-predict slightly, 
                 # BUT for "Delhi Smog" acting like 150 ug/m3 is actually closer to reality than 35.
                 # Let's keep it raw for now to ensure "High Values" are seen.
-                print(f"✅ WAQI found station: {data['data'].get('city', {}).get('name')} (AQI: {pm25_aqi})")
-                return float(pm25_aqi)
+                print(f"✅ WAQI found station: {name} (AQI: {pm25_aqi}) at {w_lat}, {w_lon}")
+                return float(pm25_aqi), w_lat, w_lon, name
     except Exception as e:
         print(f"WAQI Error: {e}")
-    return None
+    return None, None, None, None
 
 def get_live_data(lat, lon):
     try:
@@ -63,11 +63,15 @@ def get_live_data(lat, lon):
 
         # 2. Global Air Quality Data (Priority: WAQI -> Open-Meteo)
         global_pm25 = None
+        waqi_meta = None
         
         # Try WAQI first (Real Sensors)
-        global_pm25 = get_waqi_data(lat, lon)
+        val, w_lat, w_lon, w_name = get_waqi_data(lat, lon)
         
-        if global_pm25 is None:
+        if val is not None:
+            global_pm25 = val
+            waqi_meta = {"lat": w_lat, "lon": w_lon, "name": w_name, "val": val}
+        else:
             # Fallback to Satellite/Model
             print("⚠️ WAQI failed/missing. Falling back to Open-Meteo Model.")
             url_aq = f"https://air-quality-api.open-meteo.com/v1/air-quality?latitude={lat}&longitude={lon}&current=pm2_5"
@@ -76,10 +80,10 @@ def get_live_data(lat, lon):
             global_pm25 = data_aq.get("current", {}).get("pm2_5", 25.0)
 
         print(f"💨 Live Data: Wind {ws}km/h {wd}°, Elev {elev}m, Global Baseline {global_pm25}")
-        return ws, wd, elev, global_pm25
+        return ws, wd, elev, global_pm25, waqi_meta
     except Exception as e:
         print(f"Data fetch failed: {e}")
-        return 3.0, 180.0, 10.0, 25.0
+        return 3.0, 180.0, 10.0, 25.0, None
 
 # Global state
 _MODELS = None
@@ -134,7 +138,7 @@ def load_assets():
     _GEOLOCATOR = ArcGIS()
     print("Geocoder initialized (ArcGIS)")
 
-def compute_features(lat, lon, wind_speed=3.0, wind_dir=180.0, elevation=10.0, global_pm25=25.0):
+def compute_features(lat, lon, wind_speed=3.0, wind_dir=180.0, elevation=10.0, global_pm25=25.0, waqi_meta=None):
     # Simplified for app
     nearest_sensors = []
     results = _SENSOR_SNAPSHOT.get("results", [])
@@ -158,6 +162,24 @@ def compute_features(lat, lon, wind_speed=3.0, wind_dir=180.0, elevation=10.0, g
         top_candidates.sort(key=lambda s: s["dist"])
         nearest_sensors = top_candidates
         
+    # INJECT WAQI STATION (Virtual Sensor)
+    # If we have a WAQI station, it is the MOST reliable source.
+    # We add it to the list (or replace list if empty) so map and confidence logic use it.
+    if waqi_meta:
+        # Calculate distance to this station
+        w_dist = geodesic((lat, lon), (waqi_meta["lat"], waqi_meta["lon"])).meters
+        waqi_sensor = {
+            "lat": waqi_meta["lat"], 
+            "lon": waqi_meta["lon"], 
+            "pm25": waqi_meta["val"], 
+            "id": f"WAQI: {waqi_meta['name']}",
+            "dist": w_dist,
+            "is_waqi": True # Flag for confidence logic
+        }
+        # Insert at front if closest, or just append and re-sort
+        nearest_sensors.append(waqi_sensor)
+        nearest_sensors.sort(key=lambda s: s["dist"])
+
     satellite_pm25 = global_pm25 # Use Dynamic Global Baseline
     static_row = {}
     used_static = False
@@ -267,8 +289,8 @@ def compute_features(lat, lon, wind_speed=3.0, wind_dir=180.0, elevation=10.0, g
 
 def predict_pm25(lat, lon):
     load_assets()
-    ws, wd, elev, global_pm25 = get_live_data(lat, lon)
-    feature_vector, nearest_sensors, debug_info = compute_features(lat, lon, wind_speed=ws, wind_dir=wd, elevation=elev, global_pm25=global_pm25)
+    ws, wd, elev, global_pm25, waqi_meta = get_live_data(lat, lon)
+    feature_vector, nearest_sensors, debug_info = compute_features(lat, lon, wind_speed=ws, wind_dir=wd, elevation=elev, global_pm25=global_pm25, waqi_meta=waqi_meta)
     
     # ... (rest of predict_pm25)
     
@@ -278,25 +300,32 @@ def predict_pm25(lat, lon):
     if _MODELS:
         try:
             # 1. Check distance to nearest sensor
-            # If > 50km, the ML model is unreliable (trained on US data).
-            # We trust the Global API baseline directly instead.
             dist_nearest = nearest_sensors[0]["dist"] if nearest_sensors else 999999
+            is_waqi = nearest_sensors[0].get("is_waqi", False) if nearest_sensors else False
             
-            if dist_nearest > 50000: # 50km threshold
-                print(f"Sensor too far ({dist_nearest}m). Bypassing ML model, using Global API baseline.")
-                median = float(global_pm25)
-                lower = median * 0.5 # Wider uncertainty for API data
-                upper = median * 1.5
+            # BYPASS LOGIC:
+            # 1. If nearest sensor is > 50km -> Model is untrustworthy (US centric). Use Global Baseline.
+            # 2. If nearest sensor IS WAQI -> Trust it directly! (Government station). Bypass US ML Model.
+            
+            if dist_nearest > 50000 or is_waqi: 
+                if is_waqi:
+                    print(f"Using WAQI Station Data directly (Dist: {dist_nearest}m)")
+                    median = float(nearest_sensors[0]["pm25"])
+                else:
+                    print(f"Sensor too far ({dist_nearest}m). Bypassing ML model, using Global API baseline.")
+                    median = float(global_pm25)
+                
+                lower = median * 0.8 # tighter bounds for station
+                upper = median * 1.2
+                if not is_waqi: # wider for satellite
+                    lower = median * 0.5 
+                    upper = median * 1.5
             else:
                 print(f"Predicting with features: {feature_vector}")
                 lower = _MODELS["lower"].predict([feature_vector])[0]
                 median = _MODELS["median"].predict([feature_vector])[0]
                 upper = _MODELS["upper"].predict([feature_vector])[0]
                 print(f"Model Output: {lower}, {median}, {upper}")
-            
-            # PHYSICS CORRECTION LAYER (To ensure variance even if model is stuck)
-            # If we are using global features (no nearby sensors), we apply heuristics manually
-            # to ensure the user sees the impact of wind/traffic.
             
             # PHYSICS CORRECTION LAYER (To ensure variance even if model is stuck)
             # We apply physics heuristics to ALL predictions to ensure live data (Wind/Elev)
@@ -317,9 +346,11 @@ def predict_pm25(lat, lon):
             if elev > 10: median *= (1.0 - (elev / 2000.0)) # 100m -> 5% reduction
             
             # Recalculate bounds
-            if dist_nearest <= 50000: # Only tighten bounds if model was used
-                lower = median * 0.8
-                upper = median * 1.2
+            low_f = 0.8
+            up_f = 1.2
+            if is_waqi or dist_nearest <= 50000:
+                lower = median * low_f
+                upper = median * up_f
             
             print(f"Corrected Output: {lower}-{upper}")
 
@@ -338,11 +369,20 @@ def predict_pm25(lat, lon):
             median = base
         lower, upper = median*0.8, median*1.2
 
-    # Confidence
+    # Confidence Logic (Updated for WAQI)
     dist = nearest_sensors[0]["dist"] if nearest_sensors else 99999
-    if dist < 500: conf, color, text = "HIGH", "🟢", "Reliable street-level data"
-    elif dist < 2000: conf, color, text = "MEDIUM", "🟡", "Neighborhood estimate"
-    else: conf, color, text = "LOW", "🔴", "Satellite estimate (uncertain)"
+    is_waqi = nearest_sensors[0].get("is_waqi", False) if nearest_sensors else False
+    
+    if is_waqi:
+        # Relaxed thresholds for Official Gov Interface
+        if dist < 5000: conf, color, text = "HIGH", "🟢", f"Official Station ({nearest_sensors[0].get('id').replace('WAQI: ', '')})"
+        elif dist < 25000: conf, color, text = "MEDIUM", "🟡", "Regional Station Estimate"
+        else: conf, color, text = "LOW", "🔴", "Remote Station > 25km"
+    else:
+        # Strict thresholds for crowdsourced/PurpleAir
+        if dist < 500: conf, color, text = "HIGH", "🟢", "Reliable street-level data"
+        elif dist < 2000: conf, color, text = "MEDIUM", "🟡", "Neighborhood estimate"
+        else: conf, color, text = "LOW", "🔴", "Satellite estimate (uncertain)"
     
     # Advice
     advice = []
@@ -497,7 +537,22 @@ def create_app():
             
             for s in r["sensors"]:
                 c = "green" if s['pm25']<12 else "orange" if s['pm25']<35 else "red"
-                folium.Marker([s['lat'],s['lon']], popup=f"{s['pm25']}", icon=folium.Icon(color=c, icon="cloud")).add_to(m)
+                
+                # Enhanced Popup
+                sid = s.get('id', 'Sensor')
+                if "WAQI" in str(sid): 
+                    # Distinct look for Official Stations
+                    c = "blue" 
+                    icon_name = "certificate" # Star/Certificate for official
+                else: 
+                    icon_name = "cloud"
+                    
+                popup_txt = f"{sid}: {s['pm25']}"
+                folium.Marker(
+                    [s['lat'],s['lon']], 
+                    popup=popup_txt, 
+                    icon=folium.Icon(color=c, icon=icon_name, prefix='fa')
+                ).add_to(m)
                 
             return m._repr_html_(), html
 
