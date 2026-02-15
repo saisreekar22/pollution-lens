@@ -15,17 +15,25 @@ import requests
 
 def get_live_data(lat, lon):
     try:
-        url = f"https://api.open-meteo.com/v1/forecast?latitude={lat}&longitude={lon}&current_weather=true"
-        r = requests.get(url, timeout=5)
-        data = r.json()
-        ws = data["current_weather"]["windspeed"]
-        wd = data["current_weather"]["winddirection"]
-        elev = data.get("elevation", 10.0)
-        print(f"💨 Live Data: Wind {ws}km/h {wd}°, Elev {elev}m")
-        return ws, wd, elev
+        # 1. Weather Data
+        url_weather = f"https://api.open-meteo.com/v1/forecast?latitude={lat}&longitude={lon}&current_weather=true"
+        r_w = requests.get(url_weather, timeout=5)
+        data_w = r_w.json()
+        ws = data_w["current_weather"]["windspeed"]
+        wd = data_w["current_weather"]["winddirection"]
+        elev = data_w.get("elevation", 10.0)
+
+        # 2. Global Air Quality Data (The "Satellite" Baseline)
+        url_aq = f"https://air-quality-api.open-meteo.com/v1/air-quality?latitude={lat}&longitude={lon}&current=pm2_5"
+        r_aq = requests.get(url_aq, timeout=5)
+        data_aq = r_aq.json()
+        global_pm25 = data_aq.get("current", {}).get("pm2_5", 25.0) # Default 25 if API fails
+
+        print(f"💨 Live Data: Wind {ws}km/h {wd}°, Elev {elev}m, Global PM2.5 {global_pm25}")
+        return ws, wd, elev, global_pm25
     except Exception as e:
         print(f"Data fetch failed: {e}")
-        return 3.0, 180.0, 10.0
+        return 3.0, 180.0, 10.0, 25.0
 
 # Global state
 _MODELS = None
@@ -80,7 +88,7 @@ def load_assets():
     _GEOLOCATOR = ArcGIS()
     print("Geocoder initialized (ArcGIS)")
 
-def compute_features(lat, lon, wind_speed=3.0, wind_dir=180.0, elevation=10.0):
+def compute_features(lat, lon, wind_speed=3.0, wind_dir=180.0, elevation=10.0, global_pm25=25.0):
     # Simplified for app
     nearest_sensors = []
     results = _SENSOR_SNAPSHOT.get("results", [])
@@ -104,7 +112,7 @@ def compute_features(lat, lon, wind_speed=3.0, wind_dir=180.0, elevation=10.0):
         top_candidates.sort(key=lambda s: s["dist"])
         nearest_sensors = top_candidates
         
-    satellite_pm25 = 25.0
+    satellite_pm25 = global_pm25 # Use Dynamic Global Baseline
     static_row = {}
     used_static = False
     if _STATIC_TREE and _STATIC_DATA is not None:
@@ -113,7 +121,7 @@ def compute_features(lat, lon, wind_speed=3.0, wind_dir=180.0, elevation=10.0):
         
         if dist_km < 2.0:
             static_row = _STATIC_DATA.iloc[idx[0][0]]
-            satellite_pm25 = static_row.get("satellite_pm25", 25.0)
+            satellite_pm25 = static_row.get("satellite_pm25", global_pm25)
             used_static = True
 
     # On-demand feature generation (Global Scale)
@@ -213,8 +221,8 @@ def compute_features(lat, lon, wind_speed=3.0, wind_dir=180.0, elevation=10.0):
 
 def predict_pm25(lat, lon):
     load_assets()
-    ws, wd, elev = get_live_data(lat, lon)
-    feature_vector, nearest_sensors, debug_info = compute_features(lat, lon, wind_speed=ws, wind_dir=wd, elevation=elev)
+    ws, wd, elev, global_pm25 = get_live_data(lat, lon)
+    feature_vector, nearest_sensors, debug_info = compute_features(lat, lon, wind_speed=ws, wind_dir=wd, elevation=elev, global_pm25=global_pm25)
     
     # ... (rest of predict_pm25)
     
